@@ -1,0 +1,24 @@
+; zero-verify-action self-test fixture
+; Target: wasm32-browser (zerolang-wasm32-browser-v1), zero imports, 1 page (64 KiB)
+
+0000: 00 61 73 6d 01 00 00 00                                                                                        ; \0asm, version 1
+0008: 01 87 80 80 80 00                                                                                              ; type section, padded size 7
+000e: 01                                                                                                             ; 1 function types
+000f: 60 02 7f 7f 01 7f                                                                                              ; T0 - (i32, i32) -> i32
+0015: 03 82 80 80 80 00                                                                                              ; function section, padded size 2
+001b: 01 00                                                                                                          ; 1 funcs
+001d: 05 84 80 80 80 00                                                                                              ; memory section, padded size 4
+0023: 01 01 01 01                                                                                                    ; 1 memory: min=1, max=1 pages (64 KiB)
+0027: 07 90 80 80 80 00                                                                                              ; export section, padded size 16
+002d: 02                                                                                                             ; 2 exports
+002e: 06 6d 65 6d 6f 72 79 02 00                                                                                     ; "memory" -> mem 0
+0037: 03 61 64 64 00 00                                                                                              ; "add" -> func 0
+003d: 0a 8d 80 80 80 00 01                                                                                           ; code section, padded size 13, 1 bodies
+
+; === F0 - add (body 7 B) ===
+0044: 87 80 80 80 00                                                                                                 ; body_size = 7 (padded)
+0049: 00                                                                                                             ; 0 locals
+004a: 20 00                                                                                                          ; local.get 0
+004c: 20 01                                                                                                          ; local.get 1
+004e: 6a                                                                                                             ; i32.add
+004f: 0b                                                                                                             ; end

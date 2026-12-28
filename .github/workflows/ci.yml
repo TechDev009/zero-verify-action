@@ -1,0 +1,40 @@
+name: Self-Test zero-verify-action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        id: verify
+        with:
+          hex: tests/fixture/add.hex
+          wasm: tests/fixture/add.wasm
+          target: wasm32-browser
+          receipt-out: receipt.json
+      - name: Assert receipt outputs & schema
+        shell: bash
+        env:
+          OUT_SHA: ${{ steps.verify.outputs.sha256 }}
+          OUT_BYTES: ${{ steps.verify.outputs.bytes }}
+          OUT_DISAGREE: ${{ steps.verify.outputs.disagreements }}
+        run: |
+          set -euo pipefail
+          test -f receipt.json
+          test "$OUT_DISAGREE" = "0"
+          test "$OUT_BYTES" -gt 0
+          test -n "$OUT_SHA"
+          python3 -c 'import json; r=json.load(open("receipt.json")); assert r["schema"]=="zero-verify-receipt/v1" and r["ok"] is True and r["disagreements"]==0; print(json.dumps(r, indent=2))'
+      - name: Re-run with SHA-256 pin check
+        uses: ./
+        with:
+          hex: tests/fixture/add.hex
+          wasm: tests/fixture/add.wasm
+          target: wasm32-browser
+          expected-sha256: ${{ steps.verify.outputs.sha256 }}
+          receipt-out: receipt-pinned.json

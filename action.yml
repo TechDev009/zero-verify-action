@@ -1,0 +1,267 @@
+name: "zerolang Verify Gate"
+description: "Run all 6 zerolang verification gates (fmt, lint-offsets, lint, pack byte-identity, validate-wasm, verify-wasm-leaf) and emit a machine-readable receipt.json."
+author: "TechDev009"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  hex:
+    description: "Path to instruction-framed .hex source file (relative to workspace)."
+    required: true
+  wasm:
+    description: "Path to committed .wasm artifact to verify byte-for-byte against zero pack (relative to workspace)."
+    required: true
+  target:
+    description: "zerolang target profile."
+    required: false
+    default: "wasm32-browser"
+  require-padded:
+    description: "Enforce 5-byte padded LEB128 section and body sizes."
+    required: false
+    default: "true"
+  expected-sha256:
+    description: "Optional expected SHA-256 hex digest (with or without sha256: prefix) for supply-chain pinning."
+    required: false
+    default: ""
+  receipt-out:
+    description: "Output path for machine-readable JSON verification receipt (relative to workspace)."
+    required: false
+    default: "receipt.json"
+  write-summary:
+    description: "Append verification receipt table to GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+
+outputs:
+  sha256:
+    description: "Verified SHA-256 digest of the WebAssembly module."
+    value: ${{ steps.verify.outputs.sha256 }}
+  bytes:
+    description: "Verified byte size of the WebAssembly module."
+    value: ${{ steps.verify.outputs.bytes }}
+  instructions:
+    description: "Total verified instruction count."
+    value: ${{ steps.verify.outputs.instructions }}
+  loops:
+    description: "Total loop count."
+    value: ${{ steps.verify.outputs.loops }}
+  bounded-loops:
+    description: "Statically proven bounded loop count."
+    value: ${{ steps.verify.outputs.bounded-loops }}
+  indirect-calls:
+    description: "Indirect call count (0 for leaf safety)."
+    value: ${{ steps.verify.outputs.indirect-calls }}
+  uses-simd:
+    description: "Whether the verified module uses v128 SIMD instructions."
+    value: ${{ steps.verify.outputs.uses-simd }}
+  max-grow-pages:
+    description: "Maximum memory.grow pages."
+    value: ${{ steps.verify.outputs.max-grow-pages }}
+  disagreements:
+    description: "Dual-decoder disagreement count (0 expected)."
+    value: ${{ steps.verify.outputs.disagreements }}
+  receipt-path:
+    description: "Workspace-relative path to the emitted receipt JSON file."
+    value: ${{ steps.verify.outputs.receipt-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install zero CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v zero >/dev/null 2>&1; then
+          curl -fsSL https://zerolang.ai/install.sh | sh
+          echo "$HOME/.zerolang/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.zerolang/bin:$PATH"
+        fi
+        zero --version || true
+
+    - name: Run 6 zerolang verification gates & emit receipt
+      id: verify
+      shell: bash
+      env:
+        INPUT_HEX: ${{ inputs.hex }}
+        INPUT_WASM: ${{ inputs.wasm }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_REQUIRE_PADDED: ${{ inputs.require-padded }}
+        INPUT_EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
+        INPUT_RECEIPT_OUT: ${{ inputs.receipt-out }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.zerolang/bin:$PATH"
+
+        python3 - <<'PY'
+        import hashlib, json, os, pathlib, subprocess, sys
+
+        ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+
+        def safe_ws_path(rel: str, label: str) -> pathlib.Path:
+            if not rel or "\x00" in rel:
+                raise SystemExit(f"Invalid {label} path")
+            p = (ws / rel).resolve()
+            if not p.is_relative_to(ws):
+                raise SystemExit(f"{label} escapes GITHUB_WORKSPACE: {rel}")
+            return p
+
+        hex_path = safe_ws_path(os.environ["INPUT_HEX"], "hex")
+        wasm_path = safe_ws_path(os.environ["INPUT_WASM"], "wasm")
+        receipt_path = safe_ws_path(os.environ["INPUT_RECEIPT_OUT"], "receipt-out")
+        target = os.environ["INPUT_TARGET"].strip()
+        allowed_targets = {
+            "wasm32-browser",
+            "wasm32-core",
+            "wasm32-wasi",
+            "wasm32-threads",
+            "wasm64-core",
+            "wasm64-browser",
+            "wasm64-wasi",
+            "wasm64-threads",
+        }
+        if target not in allowed_targets:
+            raise SystemExit(f"Unsupported target profile: {target}")
+        if not hex_path.is_file():
+            raise SystemExit(f"Missing hex file: {hex_path.relative_to(ws)}")
+        if not wasm_path.is_file():
+            raise SystemExit(f"Missing wasm file: {wasm_path.relative_to(ws)}")
+
+        require_padded = os.environ["INPUT_REQUIRE_PADDED"].strip().lower() == "true"
+        expected_sha = os.environ["INPUT_EXPECTED_SHA256"].strip().lower()
+        if expected_sha.startswith("sha256:"):
+            expected_sha = expected_sha[7:]
+
+        def run(cmd: list[str], capture: bool = False) -> str:
+            print(f"::group::$ {' '.join(cmd)}")
+            try:
+                proc = subprocess.run(cmd, check=True, text=True, capture_output=capture)
+                if capture:
+                    print(proc.stdout.strip())
+                    if proc.stderr.strip():
+                        print(proc.stderr.strip(), file=sys.stderr)
+                return proc.stdout if capture else ""
+            finally:
+                print("::endgroup::")
+
+        # Gate 1: Canonical formatting
+        run(["zero", "fmt", "--target", target, "--file", str(hex_path), "--check"])
+
+        # Gate 2: Offset consistency
+        run(["zero", "lint-offsets", "--target", target, "--file", str(hex_path)])
+
+        # Gate 3: Instruction / comment lint
+        lint_out = run(["zero", "lint", "--target", target, "--file", str(hex_path)], capture=True)
+        lint_json = json.loads(lint_out)
+        if not lint_json.get("ok"):
+            raise SystemExit("zero lint failed")
+
+        # Gate 4: Deterministic pack byte-identity
+        packed_tmp = pathlib.Path("/tmp/zero-verify-packed.wasm")
+        if packed_tmp.exists():
+            packed_tmp.unlink()
+        pack_out = run(["zero", "pack", "--file", str(hex_path), "--out", str(packed_tmp)], capture=True)
+        pack_json = json.loads(pack_out)
+        if not pack_json.get("ok"):
+            raise SystemExit("zero pack failed")
+        packed_bytes = packed_tmp.read_bytes()
+        committed_bytes = wasm_path.read_bytes()
+        if packed_bytes != committed_bytes:
+            raise SystemExit("Committed wasm does not match zero pack output byte-for-byte")
+
+        digest = hashlib.sha256(committed_bytes).hexdigest()
+        if expected_sha and digest != expected_sha:
+            raise SystemExit(f"SHA-256 mismatch: expected {expected_sha}, got {digest}")
+
+        # Gate 5: Structural validation
+        val_cmd = ["zero", "validate-wasm", "--wasm", str(wasm_path), "--target", target]
+        if require_padded:
+            val_cmd.append("--require-padded")
+        val_out = run(val_cmd, capture=True)
+        val_json = json.loads(val_out)
+        if not val_json.get("ok") or val_json.get("disagreements"):
+            raise SystemExit("zero validate-wasm failed or reported disagreements")
+
+        # Gate 6: Formal leaf verification
+        ver_out = run(["zero", "verify-wasm-leaf", "--wasm", str(wasm_path), "--target", target], capture=True)
+        ver_json = json.loads(ver_out)
+        if not ver_json.get("ok") or ver_json.get("disagreements"):
+            raise SystemExit("zero verify-wasm-leaf failed or reported disagreements")
+
+        facts = ver_json.get("facts", {})
+        disagreements = len(ver_json.get("disagreements", []))
+        receipt = {
+            "schema": "zero-verify-receipt/v1",
+            "ok": True,
+            "target": target,
+            "profile": ver_json.get("profile"),
+            "hex": str(hex_path.relative_to(ws)),
+            "wasm": str(wasm_path.relative_to(ws)),
+            "bytes": len(committed_bytes),
+            "sha256": f"sha256:{digest}",
+            "allPaddedSizes": bool(val_json.get("facts", {}).get("allPaddedSizes", False)),
+            "imports": val_json.get("facts", {}).get("imports", 0),
+            "definedFuncs": val_json.get("facts", {}).get("definedFuncs", 0),
+            "exports": val_json.get("facts", {}).get("exports", 0),
+            "instructions": facts.get("instructions", 0),
+            "loops": facts.get("loops", 0),
+            "boundedLoops": facts.get("boundedLoops", 0),
+            "calls": facts.get("calls", 0),
+            "indirectCalls": facts.get("indirectCalls", 0),
+            "memoryOps": facts.get("memoryOps", 0),
+            "maxStackDepth": facts.get("maxStackDepth", 0),
+            "usesSimd": bool(facts.get("usesSimd", False)),
+            "memoryBytes": facts.get("memoryBytes", 0),
+            "maxGrowPages": facts.get("maxGrowPages", 0),
+            "disagreements": disagreements,
+            "oracle": ver_json.get("oracle", {}),
+            "gates": {
+                "fmt": "pass",
+                "lintOffsets": "pass",
+                "lint": "pass",
+                "packByteIdentity": "pass",
+                "validateWasm": "pass",
+                "verifyWasmLeaf": "pass",
+            },
+        }
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as f:
+                f.write(f"sha256=sha256:{digest}\n")
+                f.write(f"bytes={len(committed_bytes)}\n")
+                f.write(f"instructions={receipt['instructions']}\n")
+                f.write(f"loops={receipt['loops']}\n")
+                f.write(f"bounded-loops={receipt['boundedLoops']}\n")
+                f.write(f"indirect-calls={receipt['indirectCalls']}\n")
+                f.write(f"uses-simd={str(receipt['usesSimd']).lower()}\n")
+                f.write(f"max-grow-pages={receipt['maxGrowPages']}\n")
+                f.write(f"disagreements={disagreements}\n")
+                f.write(f"receipt-path={receipt_path.relative_to(ws)}\n")
+
+        if os.environ.get("INPUT_WRITE_SUMMARY", "true").strip().lower() == "true":
+            summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary_file:
+                lines = [
+                    "### zerolang Verification Receipt (6/6 gates passed)",
+                    "",
+                    "| Field | Value |",
+                    "| --- | --- |",
+                    f"| Profile | `{receipt['profile']}` |",
+                    f"| WASM | `{receipt['wasm']}` (`{receipt['bytes']:,}` bytes) |",
+                    f"| SHA-256 | `{receipt['sha256']}` |",
+                    f"| Functions / Exports / Imports | `{receipt['definedFuncs']}` / `{receipt['exports']}` / `{receipt['imports']}` |",
+                    f"| Instructions | `{receipt['instructions']:,}` |",
+                    f"| Loops (bounded / total) | `{receipt['boundedLoops']}/{receipt['loops']}` |",
+                    f"| Indirect Calls | `{receipt['indirectCalls']}` |",
+                    f"| SIMD (`v128`) | `{receipt['usesSimd']}` |",
+                    f"| Memory / `maxGrowPages` | `{receipt['memoryBytes']:,}` B / `{receipt['maxGrowPages']}` |",
+                    f"| Decoder Disagreements | `{disagreements}` |",
+                    "",
+                ]
+                with open(summary_file, "a", encoding="utf-8") as sf:
+                    sf.write("\n".join(lines))
+        PY

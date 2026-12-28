@@ -142,6 +142,12 @@ runs:
                     if proc.stderr.strip():
                         print(proc.stderr.strip(), file=sys.stderr)
                 return proc.stdout if capture else ""
+            except subprocess.CalledProcessError as exc:
+                if exc.stdout:
+                    print(exc.stdout.strip())
+                if exc.stderr:
+                    print(exc.stderr.strip(), file=sys.stderr)
+                raise
             finally:
                 print("::endgroup::")
 
